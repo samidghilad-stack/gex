@@ -20,7 +20,7 @@ jobs:
         run: pip install pandas numpy requests curl_cffi tzdata
       - name: Run collector
         env:
-          FORCE: "1"
+        
           TICKERS: "SPX,QQQ"
         run: python collect.py
       - name: Save history to GitHub
