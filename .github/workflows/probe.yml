@@ -1,0 +1,55 @@
+name: Cboe probe (manual, one request)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install curl_cffi
+        run: pip install curl_cffi
+
+      - name: Download SPX delayed quotes once
+        run: |
+          python3 - <<'PY'
+          import sys
+          import time
+          from curl_cffi import requests
+
+          URL = "https://cboe.com"
+          HEADERS = {
+              "Accept": "application/json, text/plain, */*",
+              "Accept-Language": "en-US,en;q=0.9",
+              "Origin": "https://cboe.com",
+              "Referer": "https://cboe.com",
+          }
+          try:
+              session = requests.Session(impersonate="chrome")
+              session.get("https://cboe.com", headers=HEADERS, timeout=30)
+              time.sleep(1.5)
+              r = session.get(URL, headers=HEADERS, timeout=60)
+          except Exception as e:
+              print("NETWORK ERROR:", type(e).__name__, e)
+              sys.exit(2)
+
+          print("HTTP status  :", r.status_code)
+          print("Size (bytes) :", len(r.content))
+          if r.status_code != 200:
+              print("RESULT: refused (HTTP %s)." % r.status_code)
+              sys.exit(1)
+          try:
+              j = r.json()
+              d = j["data"]
+              print("Payload timestamp:", j.get("timestamp"))
+              print("Spot             :", d.get("current_price"))
+              print("Option rows      :", len(d.get("options") or []))
+          except Exception as e:
+              print("RESULT: HTTP 200 but unexpected content:", type(e).__name__, e)
+              sys.exit(3)
+          print("RESULT: OK - Cboe answered the GitHub runner.")
+          PY
