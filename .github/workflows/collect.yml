@@ -1,0 +1,32 @@
+name: Collect SPX & QQQ History
+
+on:
+  schedule:
+    - cron: '*/15 14-21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install pandas numpy requests curl_cffi tzdata
+      - name: Run collector
+        env:
+          FORCE: "1"
+          TICKERS: "SPX,QQQ"
+        run: python collect.py
+      - name: Save history to GitHub
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add history/
+          git commit -m "Update SPX & QQQ history" || exit 0
+          git push
