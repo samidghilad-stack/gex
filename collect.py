@@ -30,7 +30,7 @@ NY = ZoneInfo("America/New_York")
 WINDOW = (dtime(9, 40), dtime(16, 50))      # data is ~15 min late: 9:40 ET shows the 9:25-9:30 open at the earliest
 BLOCK_PAUSE_H = 6
 STALE_H = 3                                  # a payload older than this is yesterday's close / a holiday: not stored
-MAX_DTE = float(os.environ.get("MAX_DTE", "14"))
+MAX_DTE = float(os.environ.get("MAX_DTE", "45"))
 TICKERS = [t.strip().upper() for t in os.environ.get("TICKERS", "SPX,QQQ").split(",") if t.strip()]
 FORCE = os.environ.get("FORCE", "").strip().lower() in ("1", "true", "yes")
 
@@ -98,7 +98,7 @@ def collect(ticker: str, now: datetime) -> int:
         print(f"{ticker}: payload stamp {stamp:%Y-%m-%d %H:%M} UTC is {age_h:.1f} h old (closed market / holiday); not stored")
         return 0
     ivc = A.summarize(chain, spot)["chain"]
-    rows = VH.build_buckets(ivc, spot, ticker)
+    rows = VH.build_buckets(ivc, spot, ticker) + VH.build_cm_iv(ivc, spot, ticker, target_days=30.0)
     before = rows_in_file(ticker)
     VH.save_snapshot(ticker, pd.Timestamp(stamp), stamp.astimezone(NY).date(), rows)
     added = rows_in_file(ticker) - before
