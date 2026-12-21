@@ -204,3 +204,66 @@ def windowed_mean(df: pd.DataFrame, group: str, bucket: str, col: str, now: pd.T
     d = _match(df, group, bucket, expiry)
     d = d[(d["timestamp"] >= cutoff) & (d["timestamp"] <= now) & d[col].notna()]
     return (float(d[col].mean()), len(d)) if len(d) else (None, 0)
+def constant_maturity_iv(term: pd.DataFrame, target_days: float = 30.0) -> tuple:
+    """A smooth, roll-free 'target_days'-maturity ATM IV, interpolated in TOTAL VARIANCE
+    between the two expiries bracketing target_days (same method the VIX itself uses to
+    blend two SPX expiries into one 30-day number). Unlike the 0DTE/Next/~7d buckets,
+    this does NOT jump between different contracts day to day: it is always "the market's
+    current N-day-ahead IV", so its history is comparable across days.
+
+    Returns (iv_or_None, info) where info notes whether it's a true interpolation or just
+    the nearest available expiry (when target_days falls outside what's listed).
+    """
+    if term is None or len(term) == 0:
+        return None, {"note": "no expiries available"}
+    t = term.dropna(subset=["tte_days", "atm_iv"]).sort_values("tte_days").reset_index(drop=True)
+    if len(t) == 0:
+        return None, {"note": "no expiries with a usable ATM IV"}
+    if len(t) == 1 or target_days <= t["tte_days"].iloc[0]:
+        row = t.iloc[0]
+        return float(row["atm_iv"]), {"note": "nearest available (not a true interpolation)",
+                                      "tte_days": float(row["tte_days"])}
+    if target_days >= t["tte_days"].iloc[-1]:
+        row = t.iloc[-1]
+        return float(row["atm_iv"]), {"note": "nearest available (not a true interpolation)",
+                                      "tte_days": float(row["tte_days"])}
+    i = t["tte_days"].searchsorted(target_days)
+    t1, iv1 = t["tte_days"].iloc[i - 1], t["atm_iv"].iloc[i - 1]
+    t2, iv2 = t["tte_days"].iloc[i], t["atm_iv"].iloc[i]
+    w = (target_days - t1) / (t2 - t1)
+    var_t = (1 - w) * iv1 * iv1 * t1 + w * iv2 * iv2 * t2
+    iv_cm = (var_t / target_days) ** 0.5
+    return float(iv_cm), {"note": "interpolated", "t1": float(t1), "t2": float(t2)}
+
+
+def build_cm_iv(chain_iv: pd.DataFrame, spot: float, ticker: str, target_days: float = 30.0) -> list:
+    """-> list of {group, bucket, atm_iv} using constant_maturity_iv(), one row per root
+    group (same AM/PM split as build_buckets). bucket is always f"CM{target_days:g}d"."""
+    split = ticker.upper() in AM_ROOTS and "root" in chain_iv.columns
+    groups = ([(ROOT_LABEL.get(r, r), g) for r, g in chain_iv.groupby("root")] if split
+             else [("", chain_iv)])
+    out = []
+    bucket = f"CM{target_days:g}d"
+    for group_label, g in groups:
+        term = A.atm_term_structure(g, spot)
+        iv_cm, info = constant_maturity_iv(term, target_days)
+        out.append({"group": group_label, "bucket": bucket, "expiry": "", "tte_days": target_days,
+                   "atm_iv": iv_cm, "move_pct": None, "skew": None, "note": info.get("note", "")})
+    return out
+
+
+def iv_rank(df: pd.DataFrame, group: str, bucket: str, current: float):
+    """IV Rank (0-100): where `current` sits between the lowest and highest ATM IV saved for
+    this (group, bucket) so far. Uses whatever history exists (there is no fixed 1-year
+    requirement) — the caller should report how many distinct days that covers, since a
+    rank from a handful of days means little."""
+    d = _match(df, group, bucket)
+    vals = pd.to_numeric(d["atm_iv"], errors="coerce").dropna()
+    if current is None or len(vals) == 0:
+        return None, 0
+    lo, hi = float(vals.min()), float(vals.max())
+    n_days = d["trading_date"].nunique() if "trading_date" in d.columns else len(vals)
+    if hi <= lo:
+        return 50.0, int(n_days)                 # no observed range yet: can't rank, show neutral
+    rank = (current - lo) / (hi - lo) * 100.0
+    return float(max(0.0, min(100.0, rank))), int(n_days)
