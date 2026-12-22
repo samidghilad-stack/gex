@@ -149,27 +149,29 @@ def build_buckets(chain_iv: pd.DataFrame, spot: float, ticker: str) -> list[dict
 
 
 def save_snapshot(ticker: str, timestamp: pd.Timestamp, trading_date, rows: list[dict]) -> None:
-    """Append one snapshot. Streamlit re-runs the script on every click with the SAME data timestamp, so a
-    timestamp that is already stored is skipped (otherwise each click would add a duplicate snapshot)."""
+    """Append rows of one snapshot. Streamlit re-runs the script on every click with the SAME data timestamp, and the
+    app may save the buckets and the 30-day rows in two separate calls with that same timestamp, so duplicates are
+    detected per row (timestamp, group, bucket), not per timestamp. Rows without an ATM IV are never stored."""
+    rows = [r for r in (rows or []) if r.get("atm_iv") is not None and not pd.isna(r["atm_iv"])]
     if not rows or timestamp is None or pd.isna(timestamp):
         return
     HISTORY_DIR.mkdir(exist_ok=True)
     p = history_path(ticker)
-    ts_iso = pd.Timestamp(timestamp).tz_convert("UTC").isoformat() if pd.Timestamp(timestamp).tzinfo \
-        else pd.Timestamp(timestamp).tz_localize("UTC").isoformat()
-    new = pd.DataFrame([{"timestamp": ts_iso, "trading_date": str(trading_date), **r} for r in rows])
-    new = new.reindex(columns=COLS)
+    ts = pd.Timestamp(timestamp)
+    ts_iso = (ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC")).isoformat()
+    new = pd.DataFrame([{"timestamp": ts_iso, "trading_date": str(trading_date), **r} for r in rows]).reindex(columns=COLS)
     if not p.exists():
         new.to_csv(p, index=False)
         return
     old = pd.read_csv(p, dtype=str, keep_default_na=False)
-    if "timestamp" in old.columns and ts_iso in set(old["timestamp"]):
-        return
-    if list(old.columns) == COLS:
-        new.to_csv(p, mode="a", header=False, index=False)
-    else:                                   # different header: keep the old file aside, start a clean long-format one
+    if list(old.columns) != COLS:           # different header: keep the old file aside, start a clean long-format one
         p.replace(p.with_suffix(".old.csv"))
         new.to_csv(p, index=False)
+        return
+    seen = set(zip(old["timestamp"], old["group"], old["bucket"]))
+    new = new[[(t, g, b) not in seen for t, g, b in zip(new["timestamp"], new["group"].fillna(""), new["bucket"])]]
+    if not new.empty:
+        new.to_csv(p, mode="a", header=False, index=False)
 
 
 def _match(df: pd.DataFrame, group: str, bucket: str, expiry=None) -> pd.DataFrame:
@@ -204,66 +206,124 @@ def windowed_mean(df: pd.DataFrame, group: str, bucket: str, col: str, now: pd.T
     d = _match(df, group, bucket, expiry)
     d = d[(d["timestamp"] >= cutoff) & (d["timestamp"] <= now) & d[col].notna()]
     return (float(d[col].mean()), len(d)) if len(d) else (None, 0)
-def constant_maturity_iv(term: pd.DataFrame, target_days: float = 30.0) -> tuple:
-    """A smooth, roll-free 'target_days'-maturity ATM IV, interpolated in TOTAL VARIANCE
-    between the two expiries bracketing target_days (same method the VIX itself uses to
-    blend two SPX expiries into one 30-day number). Unlike the 0DTE/Next/~7d buckets,
-    this does NOT jump between different contracts day to day: it is always "the market's
-    current N-day-ahead IV", so its history is comparable across days.
 
-    Returns (iv_or_None, info) where info notes whether it's a true interpolation or just
-    the nearest available expiry (when target_days falls outside what's listed).
-    """
+
+def constant_maturity_iv(term: pd.DataFrame, target_days: float = 30.0) -> tuple:
+    """A smooth 'target_days'-maturity ATM IV, interpolated in TOTAL VARIANCE between the two expiries that bracket
+    target_days (the same blending idea the VIX uses, though the VIX works on model-free variance, not ATM IV).
+    Unlike the 0DTE/Next/~7d buckets it does not jump between different contracts from one day to the next.
+
+    Returns (iv_or_None, info). info["note"] is "interpolated" only when two expiries bracket target_days;
+    otherwise the value is just the nearest expiry and must NOT be treated as a 30-day IV."""
     if term is None or len(term) == 0:
         return None, {"note": "no expiries available"}
     t = term.dropna(subset=["tte_days", "atm_iv"]).sort_values("tte_days").reset_index(drop=True)
     if len(t) == 0:
         return None, {"note": "no expiries with a usable ATM IV"}
-    if len(t) == 1 or target_days <= t["tte_days"].iloc[0]:
-        row = t.iloc[0]
+    if len(t) == 1 or target_days <= t["tte_days"].iloc[0] or target_days >= t["tte_days"].iloc[-1]:
+        row = t.iloc[0] if target_days <= t["tte_days"].iloc[0] else t.iloc[-1]
         return float(row["atm_iv"]), {"note": "nearest available (not a true interpolation)",
                                       "tte_days": float(row["tte_days"])}
-    if target_days >= t["tte_days"].iloc[-1]:
-        row = t.iloc[-1]
-        return float(row["atm_iv"]), {"note": "nearest available (not a true interpolation)",
-                                      "tte_days": float(row["tte_days"])}
-    i = t["tte_days"].searchsorted(target_days)
-    t1, iv1 = t["tte_days"].iloc[i - 1], t["atm_iv"].iloc[i - 1]
-    t2, iv2 = t["tte_days"].iloc[i], t["atm_iv"].iloc[i]
+    i = int(t["tte_days"].searchsorted(target_days))
+    t1, iv1 = float(t["tte_days"].iloc[i - 1]), float(t["atm_iv"].iloc[i - 1])
+    t2, iv2 = float(t["tte_days"].iloc[i]), float(t["atm_iv"].iloc[i])
     w = (target_days - t1) / (t2 - t1)
     var_t = (1 - w) * iv1 * iv1 * t1 + w * iv2 * iv2 * t2
-    iv_cm = (var_t / target_days) ** 0.5
-    return float(iv_cm), {"note": "interpolated", "t1": float(t1), "t2": float(t2)}
+    return float((var_t / target_days) ** 0.5), {"note": "interpolated", "t1": t1, "t2": t2}
 
 
 def build_cm_iv(chain_iv: pd.DataFrame, spot: float, ticker: str, target_days: float = 30.0) -> list:
-    """-> list of {group, bucket, atm_iv} using constant_maturity_iv(), one row per root
-    group (same AM/PM split as build_buckets). bucket is always f"CM{target_days:g}d"."""
+    """-> list of {group, bucket, atm_iv, ...}, one row per root group (same AM/PM split as build_buckets).
+    atm_iv is None unless the 30-day value is a true interpolation: a nearest-expiry value stored under a
+    '30-day' label would silently pollute the IV Rank history."""
     split = ticker.upper() in AM_ROOTS and "root" in chain_iv.columns
-    groups = ([(ROOT_LABEL.get(r, r), g) for r, g in chain_iv.groupby("root")] if split
-             else [("", chain_iv)])
-    out = []
-    bucket = f"CM{target_days:g}d"
+    groups = ([(ROOT_LABEL.get(r, r), g) for r, g in chain_iv.groupby("root")] if split else [("", chain_iv)])
+    out, bucket = [], f"CM{target_days:g}d"
     for group_label, g in groups:
-        term = A.atm_term_structure(g, spot)
-        iv_cm, info = constant_maturity_iv(term, target_days)
+        iv_cm, info = constant_maturity_iv(A.atm_term_structure(g, spot), target_days)
+        ok = info.get("note") == "interpolated"
         out.append({"group": group_label, "bucket": bucket, "expiry": "", "tte_days": target_days,
-                   "atm_iv": iv_cm, "move_pct": None, "skew": None, "note": info.get("note", "")})
+                    "atm_iv": iv_cm if ok else None, "move_pct": None, "skew": None, "note": info.get("note", "")})
     return out
 
 
-def iv_rank(df: pd.DataFrame, group: str, bucket: str, current: float):
-    """IV Rank (0-100): where `current` sits between the lowest and highest ATM IV saved for
-    this (group, bucket) so far. Uses whatever history exists (there is no fixed 1-year
-    requirement) — the caller should report how many distinct days that covers, since a
-    rank from a handful of days means little."""
+def iv_rank(df: pd.DataFrame, group: str, bucket: str, current: float, min_days: int = 20):
+    """IV Rank (0-100): where `current` sits between the lowest and highest ATM IV saved for this (group, bucket).
+    Returns (rank_or_None, distinct_days). None until `min_days` distinct trading days exist (a rank from a handful
+    of days says nothing) and when no range has been observed yet. Intraday snapshots all count, so the extremes
+    are intraday extremes; this is not the usual 52-week daily-close IV Rank."""
     d = _match(df, group, bucket)
     vals = pd.to_numeric(d["atm_iv"], errors="coerce").dropna()
-    if current is None or len(vals) == 0:
-        return None, 0
+    n_days = int(d["trading_date"].nunique()) if len(d) else 0
+    if current is None or len(vals) == 0 or n_days < min_days:
+        return None, n_days
     lo, hi = float(vals.min()), float(vals.max())
-    n_days = d["trading_date"].nunique() if "trading_date" in d.columns else len(vals)
     if hi <= lo:
-        return 50.0, int(n_days)                 # no observed range yet: can't rank, show neutral
-    rank = (current - lo) / (hi - lo) * 100.0
-    return float(max(0.0, min(100.0, rank))), int(n_days)
+        return None, n_days
+    return float(max(0.0, min(100.0, (current - lo) / (hi - lo) * 100.0))), n_days
+
+
+# ---- 30-day constant-maturity IV curve (one curve per trading day, to compare dates) --------------------------
+
+PM_ROOT = {"SPX": "SPXW", "NDX": "NDXP"}
+
+
+def pm_only(chain_iv: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """For SPX/NDX keep only the PM-settled weekly root (SPXW / NDXP) when it is present. AM monthly and PM weekly
+    contracts share calendar dates, and averaging them under one date mixes two settlement times. Other tickers,
+    or a chain without that root, are returned unchanged."""
+    root = PM_ROOT.get(ticker.upper())
+    if root and "root" in chain_iv.columns and (chain_iv["root"] == root).any():
+        return chain_iv[chain_iv["root"] == root].copy()
+    return chain_iv
+
+
+def build_30d_smile(chain_iv: pd.DataFrame, spot: float, target_days: float = 30.0) -> tuple[pd.Series, str]:
+    """30-day constant-maturity IV smile by strike, interpolated in total variance between the two expiries that
+    bracket target_days. Pass a single-root chain (see pm_only). Returns (Series indexed by strike, note)."""
+    term = A.atm_term_structure(chain_iv, spot)
+    if term is None or len(term) == 0:
+        return pd.Series(dtype=float), "no expiries"
+    t = term.dropna(subset=["tte_days", "atm_iv"]).sort_values("tte_days").reset_index(drop=True)
+    if len(t) == 0:
+        return pd.Series(dtype=float), "no usable IV"
+    if len(t) == 1 or target_days <= t["tte_days"].iloc[0]:
+        return A.smile(chain_iv, t.iloc[0]["expiry"]), f"nearest ({t.iloc[0]['tte_days']:.1f}d)"
+    if target_days >= t["tte_days"].iloc[-1]:
+        return A.smile(chain_iv, t.iloc[-1]["expiry"]), f"nearest ({t.iloc[-1]['tte_days']:.1f}d)"
+    i = int(t["tte_days"].searchsorted(target_days))
+    t1, exp1 = float(t["tte_days"].iloc[i - 1]), t["expiry"].iloc[i - 1]
+    t2, exp2 = float(t["tte_days"].iloc[i]), t["expiry"].iloc[i]
+    sm1, sm2 = A.smile(chain_iv, exp1), A.smile(chain_iv, exp2)
+    common = sm1.index.intersection(sm2.index)
+    if len(common) == 0:
+        return sm1, f"nearest ({t1:.1f}d)"
+    w = (target_days - t1) / (t2 - t1)
+    var_30 = (1.0 - w) * (sm1.loc[common].values ** 2) * t1 + w * (sm2.loc[common].values ** 2) * t2
+    return pd.Series((var_30.clip(min=0.0) / target_days) ** 0.5, index=common), f"interpolated ({t1:.0f}d & {t2:.0f}d)"
+
+
+def save_30d_smile(ticker: str, trading_date, sm30: pd.Series, spot: float) -> None:
+    """One 30-day IV curve per trading day in smile30_<TICKER>.csv (a later save on the same day replaces it)."""
+    if sm30 is None or len(sm30) == 0 or trading_date is None:
+        return
+    HISTORY_DIR.mkdir(exist_ok=True)
+    p = HISTORY_DIR / f"smile30_{ticker.upper()}.csv"
+    d_str = str(trading_date)[:10]
+    sub = sm30[(sm30.index >= spot * 0.75) & (sm30.index <= spot * 1.25)]
+    if len(sub) == 0:
+        return
+    new_df = pd.DataFrame({"trading_date": d_str, "spot": round(float(spot), 2), "strike": sub.index.values,
+                           "iv_pct": (sub.values * 100.0).round(2)})
+    if p.exists():
+        old = pd.read_csv(p, dtype={"trading_date": str})
+        old = old[old["trading_date"] != d_str]
+        new_df = pd.concat([old, new_df], ignore_index=True)
+    new_df.to_csv(p, index=False)
+
+
+def load_30d_smiles(ticker: str) -> pd.DataFrame:
+    p = HISTORY_DIR / f"smile30_{ticker.upper()}.csv"
+    return pd.read_csv(p, dtype={"trading_date": str}) if p.exists() else pd.DataFrame(
+        columns=["trading_date", "spot", "strike", "iv_pct"])
+
